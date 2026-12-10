@@ -191,6 +191,34 @@ function patch_rockchip() {
                 fi
             done
         done
+        # 启用 CIFS/SMB 客户端内核支持（kmod-fs-cifs / mount.cifs）。
+        # 已存在的配置不降级：现有的 =y 保持不动，只补齐缺失项或 is not set。
+        for cfgfile in target/linux/rockchip/config-*; do
+            [ -f "$cfgfile" ] || continue
+            for cfg in \
+                CONFIG_CIFS=m \
+                CONFIG_CIFS_XATTR=y \
+                CONFIG_CIFS_POSIX=y \
+                CONFIG_CIFS_ALLOW_INSECURE_LEGACY=y \
+                CONFIG_NLS_UTF8=m \
+                CONFIG_NLS_UCS2_UTILS=m \
+                CONFIG_DNS_RESOLVER=m \
+                CONFIG_NETFS_SUPPORT=m \
+                CONFIG_CRYPTO_CMAC=m \
+                CONFIG_CRYPTO_ECB=m \
+                CONFIG_CRYPTO_CCM=m \
+                CONFIG_CRYPTO_AEAD=m \
+                CONFIG_CRYPTO_DES=m ; do
+                sym="${cfg%%=*}"
+                if grep -q "^${sym}=" "$cfgfile"; then
+                    continue
+                elif grep -q "^# ${sym} is not set" "$cfgfile"; then
+                    sed -i "s|^# ${sym} is not set|${cfg}|" "$cfgfile"
+                else
+                    echo "${cfg}" >> "$cfgfile"
+                fi
+            done
+        done
         rm -rf tpm312
         }
 
