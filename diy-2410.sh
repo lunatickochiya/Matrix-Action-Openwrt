@@ -166,7 +166,7 @@ function patch_rockchip() {
         done
         # 启用 RK3399 VPU 硬解码（hantro: H.264/VP8；rkvdec: H.264/VP9），
         # 供 ffmpeg 的 v4l2m2m 解码器做转码（降码率）时使用
-        for cfgfile in target/linux/rockchip/config-*; do
+        for cfgfile in target/linux/rockchip/config-* target/linux/rockchip/*/config-*; do
             [ -f "$cfgfile" ] || continue
             for cfg in \
                 CONFIG_MEDIA_SUPPORT=y \
@@ -193,7 +193,7 @@ function patch_rockchip() {
         done
         # 启用 CIFS/SMB 客户端内核支持（kmod-fs-cifs / mount.cifs）。
         # 已存在的配置不降级：现有的 =y 保持不动，只补齐缺失项或 is not set。
-        for cfgfile in target/linux/rockchip/config-*; do
+        for cfgfile in target/linux/rockchip/config-* target/linux/rockchip/*/config-*; do
             [ -f "$cfgfile" ] || continue
             for cfg in \
                 CONFIG_CIFS=m \
