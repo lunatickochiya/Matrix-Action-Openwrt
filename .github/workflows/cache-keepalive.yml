@@ -68,6 +68,33 @@ jobs:
           restore-keys: rockchip-nftables-cache-openwrt-
           lookup-only: true
 
+      # ---- 2410 rockchip 工具链缓存（CACHE_ONLY=true 预热，key 前缀 tc-）----
+      - name: Touch tc-openwrt-2410
+        id: tc-2410
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            staging_dir/host*
+            staging_dir/tool*
+            .ccache
+          key: tc-openwrt-2410-cache-openwrt-
+          restore-keys: tc-openwrt-2410-cache-openwrt-
+          lookup-only: true
+
+      - name: Touch tc-openwrt-2410_eBPF
+        id: tc-2410-ebpf
+        continue-on-error: true
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            staging_dir/host*
+            staging_dir/tool*
+            .ccache
+          key: tc-openwrt-2410_eBPF-cache-openwrt-
+          restore-keys: tc-openwrt-2410_eBPF-cache-openwrt-
+          lookup-only: true
+
       # ---- meson（2305，mixkey = target）----
       - name: Touch meson-ipt
         id: meson-ipt
@@ -102,5 +129,7 @@ jobs:
           echo "  rockchip-nftables_eBPF: ${{ steps.rk-nft-ebpf.outputs.cache-matched-key }}"
           echo "  rockchip-iptables     : ${{ steps.rk-ipt.outputs.cache-matched-key }}"
           echo "  rockchip-nftables     : ${{ steps.rk-nft.outputs.cache-matched-key }}"
+          echo "  tc-openwrt-2410       : ${{ steps.tc-2410.outputs.cache-matched-key }}"
+          echo "  tc-openwrt-2410_eBPF  : ${{ steps.tc-2410-ebpf.outputs.cache-matched-key }}"
           echo "  meson-ipt             : ${{ steps.meson-ipt.outputs.cache-matched-key }}"
           echo "  meson-nft             : ${{ steps.meson-nft.outputs.cache-matched-key }}"

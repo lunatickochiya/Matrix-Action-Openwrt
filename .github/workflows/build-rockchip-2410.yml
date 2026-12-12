@@ -43,6 +43,15 @@ on:
         - 'true'
         - 'false'
 
+      CACHE_ONLY:
+        description: 'Only build and upload the toolchain cache (no firmware)'
+        required: true
+        default: 'false'
+        type: choice
+        options:
+        - 'false'
+        - 'true'
+
       patch_repo:
         description: 'Use json patch repo true(1) or false(0) See ReadME'
         required: true
@@ -51,7 +60,7 @@ on:
       config_repo:
         description: 'Use json config repo true(1) or false(0) See ReadME'
         required: true
-        default: '{"Cache": "1", "CacheSave": "false", "UPLOAD_RELEASE": "1", "ALLKMOD": "1"}'
+        default: '{"Cache": "1", "CacheSave": "true", "UPLOAD_RELEASE": "1", "ALLKMOD": "1"}'
 env:
   TZ: Asia/Shanghai
 
@@ -78,7 +87,10 @@ jobs:
       - name: 生成矩阵配置
         id: set-matrix
         run: |
-          if [ "${{ github.event.inputs.MACH }}" == "${{ matrix.rockchip }}" ] && [ "${{ github.event.inputs.REPO }}" == "openwrt-24.10" ]; then
+          if [ "${{ github.event.inputs.CACHE_ONLY }}" == "true" ] && [ "${{ github.event.inputs.MACH }}" == "${{ matrix.rockchip }}" ]; then
+            # 工具链与 iptables/nftables 无关，缓存预热只跑一个 target，避免重复上传同一 asset。
+            matrix={\"include\":[{\"target\":\"rockchip-iptables\",\"repo\":\"${{ github.event.inputs.REPO }}\"}]}
+          elif [ "${{ github.event.inputs.MACH }}" == "${{ matrix.rockchip }}" ] && [ "${{ github.event.inputs.REPO }}" == "openwrt-24.10" ]; then
             matrix={\"include\":[{\"target\":\"rockchip-iptables\",\"repo\":\"openwrt-24.10\"},{\"target\":\"rockchip-nftables\",\"repo\":\"openwrt-24.10\"}]}
           elif [ "${{ github.event.inputs.MACH }}" == "${{ matrix.rockchip }}" ] && [ "${{ github.event.inputs.REPO }}" == "main" ]; then
             matrix={\"include\":[{\"target\":\"rockchip-iptables\",\"repo\":\"main\"},{\"target\":\"rockchip-nftables\",\"repo\":\"main\"}]}
@@ -97,8 +109,17 @@ jobs:
       Matrix_Target: ${{ matrix.target }}
       Target_CFG_Machine: ${{github.event.inputs.MACH}}
       OpenWrt_PATCH_FILE_DIR: openwrt-2410
+      CACHE_ONLY: ${{ github.event.inputs.CACHE_ONLY }}
+      # 正式编译失败/超时也保存 ccache，避免下一次又从零开始；预热任务失败时不保存，
+      # 防止把不完整的工具链写进缓存。
+      CACHEWRT_SAVE_ON_FAILURE: ${{ github.event.inputs.CACHE_ONLY != 'true' }}
     
     steps:
+    - name: 记录 build job 开始时间
+      # 6h 是 GitHub Hosted Runner 的硬上限；编译步骤据此计算剩余预算，
+      # 到 5h55m 主动停止，留 5 分钟给缓存 post 保存（cancelled 不会保存缓存）。
+      run: echo "BUILD_JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
     - name: 检查
       uses: actions/checkout@main
 
@@ -303,14 +324,136 @@ jobs:
         make download -j$(nproc)
         find dl -size -1024c -exec rm -f {} \;
 
-    - name: 缓存staging
-      uses: HiGarfield/cachewrtbuild@main
-      if: env.Cache == '1' && !cancelled()
+    - name: 恢复工具链（Actions 缓存）
+      # 工具链缓存由 CACHE_ONLY=true 的预热任务单独保存，key 只与 tools/toolchain
+      # 的 git hash 有关，命中时 fetch 会顺手改 Makefile 跳过工具链编译。
+      id: tc_cache
+      if: env.Cache == '1' && env.CACHE_ONLY != 'true' && !cancelled()
+      uses: lunatickochiya/cachewrtbuild@save-on-failure
       with:
         ccache: 'true'
+        toolchain: 'true'
+        skip: 'true'
+        mixkey: tc-${{ env.OpenWrt_PATCH_FILE_DIR }}${{ env.eBPF }}
+        prefix: ${{ github.workspace }}/openwrt
+        skip_saving: 'true'
+
+    - name: 恢复工具链（Release 兜底）
+      # Actions 缓存未命中时，从 toolchain-cache Release 下载同 tools/toolchain
+      # hash 的压缩包；没有就现场编译，不阻断构建。
+      if: env.Cache == '1' && env.CACHE_ONLY != 'true' && steps.tc_cache.outputs.hit != '1'
+      working-directory: ./openwrt
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        command -v zstd >/dev/null || sudo apt-get install -y -qq zstd
+        TC_HASH=$(git log --pretty=tformat:"%h" -n1 tools toolchain)
+        TC_TARGET="${{ matrix.target }}"
+        TC_TARGET="${TC_TARGET%-iptables}"
+        TC_TARGET="${TC_TARGET%-nftables}"
+        TC_SUFFIX="${eBPF:-}"
+        ASSET="toolchain-${OpenWrt_PATCH_FILE_DIR}-${TC_TARGET}${TC_SUFFIX}-${TC_HASH}.tar.zst"
+        if gh release download toolchain-cache -p "$ASSET" -D /tmp --clobber 2>/dev/null; then
+          echo "从 Release 恢复工具链：$ASSET"
+          tar --zstd -xf "/tmp/$ASSET" -C .
+          sed -i 's/ $(tool.*\/stamp-compile)//;' Makefile
+          sed -i 's/ $(tool.*\/stamp-install)//;' Makefile
+        else
+          echo "::notice ::未找到 $ASSET，本次现场编译工具链（可先跑 CACHE_ONLY=true 预热）"
+        fi
+
+    - name: 修正工具链缓存时间戳
+      # actions/cache 解压后 mtime 可能早于源码，make 会把 host/tool stamp 判为过期，
+      # 白重编一遍工具链。touch 一下 stamp，再补 tmp/.build（所有 stamp 的公共依赖）。
+      if: env.CACHE_ONLY != 'true' && !cancelled()
+      working-directory: ./openwrt
+      run: |
+        if [ -d staging_dir ]; then
+          find staging_dir -type d -name stamp -not -path "*target*" -print0 2>/dev/null |
+            while IFS= read -r -d '' d; do
+              find "$d" -type f -exec touch {} + 2>/dev/null || true
+            done
+        fi
+        mkdir -p tmp
+        echo 1 > tmp/.build
+
+    - name: 缓存staging（ccache）
+      # 工具链由上面的 tc_cache / Release 恢复；这里只缓存 .ccache，避免和工具链
+      # 缓存重复占用仓库的 10GB Actions 缓存配额。
+      if: env.Cache == '1' && env.CACHE_ONLY != 'true' && !cancelled()
+      uses: lunatickochiya/cachewrtbuild@save-on-failure
+      with:
+        ccache: 'true'
+        toolchain: 'false'
         mixkey: ${{ matrix.target }}${{ env.eBPF }}${{ env.Branch }}
         prefix: ${{ github.workspace }}/openwrt
         skip_saving: ${{ env.CacheSave }}
+
+    - name: 编译 tools + toolchain（缓存预热）
+      if: env.CACHE_ONLY == 'true'
+      working-directory: ./openwrt
+      run: |
+        echo -e "$(nproc) thread toolchain compile"
+        (
+          while true; do
+            avail=$(df --output=avail -BG / 2>/dev/null | tail -n1 | tr -dc '0-9')
+            if [ -n "$avail" ] && [ "$avail" -lt 6 ]; then
+              echo "::error ::磁盘剩余仅 ${avail}G，主动终止预热（保存已编出的缓存）"
+              pkill -TERM -x make 2>/dev/null || true
+              sleep 5
+              pkill -KILL -x make 2>/dev/null || true
+              break
+            fi
+            sleep 60
+          done
+        ) &
+        disk_watchdog=$!
+        set +e
+        make -j$(nproc) tools/install toolchain/install
+        rc=$?
+        kill "$disk_watchdog" 2>/dev/null || true
+        set -e
+        [ "$rc" -eq 0 ] || exit "$rc"
+
+    - name: 保存工具链到 Actions 缓存
+      # 使用与固件构建相同的 mixkey，下一次正式构建可直接命中。
+      if: env.CACHE_ONLY == 'true'
+      uses: lunatickochiya/cachewrtbuild@save-on-failure
+      with:
+        ccache: 'true'
+        toolchain: 'true'
+        skip: 'true'
+        mixkey: tc-${{ env.OpenWrt_PATCH_FILE_DIR }}${{ env.eBPF }}
+        prefix: ${{ github.workspace }}/openwrt
+
+    - name: 上传工具链到 Release
+      if: env.CACHE_ONLY == 'true'
+      working-directory: ./openwrt
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        command -v zstd >/dev/null || sudo apt-get install -y -qq zstd
+        TC_HASH=$(git log --pretty=tformat:"%h" -n1 tools toolchain)
+        TC_TARGET="${{ matrix.target }}"
+        TC_TARGET="${TC_TARGET%-iptables}"
+        TC_TARGET="${TC_TARGET%-nftables}"
+        TC_SUFFIX="${eBPF:-}"
+        ASSET="toolchain-${OpenWrt_PATCH_FILE_DIR}-${TC_TARGET}${TC_SUFFIX}-${TC_HASH}.tar.zst"
+        echo "toolchain hash: $TC_HASH / asset: $ASSET"
+        gh release view toolchain-cache >/dev/null 2>&1 || \
+          gh release create toolchain-cache -t "toolchain-cache" -n "Independent toolchain caches for firmware builds"
+        tar -cf - staging_dir/host* staging_dir/tool* | zstd -3 -T0 -q -o "/tmp/$ASSET"
+        ls -lh "/tmp/$ASSET"
+        gh release upload toolchain-cache "/tmp/$ASSET" --clobber
+        # 同一 target/eBPF 只保留最新一份，避免 Release 资产无限增长
+        gh release view toolchain-cache --json assets --jq '.assets[].name' 2>/dev/null |
+          grep -F "toolchain-${OpenWrt_PATCH_FILE_DIR}-${TC_TARGET}${TC_SUFFIX}-" |
+          grep -vxF "$ASSET" |
+          while read -r old; do
+            [ -n "$old" ] && gh release delete-asset toolchain-cache "$old" -y || true
+          done
 
     - name: 检查空间使用情况
       if: (!cancelled())
@@ -318,11 +461,97 @@ jobs:
 
     - name: 编译固件
       id: compile
+      if: env.CACHE_ONLY != 'true'
       working-directory: ./openwrt
+      env:
+        # 6h 是 build job 的总时限；从 job 开始算，5h55m 必须停止编译，
+        # 留 5 分钟给缓存 post 上传（cancelled 状态不会保存缓存）。
+        BUILD_JOB_STOP_SECONDS: '21300'
+        CACHE_RESERVE_SECONDS: '300'
+        BUILD_JOB_SETUP_MARGIN_SECONDS: '60'
+        # ccache 上限 6G：太小内核对象会被后续包挤出，太大又会挤占 10G 缓存配额。
+        CCACHE_MAXSIZE: '6G'
       run: |
-        echo -e "$(($(nproc)+1)) thread compile"
-        make -j$(($(nproc)+1)) || make -j1 V=s
+        start=${BUILD_JOB_START_EPOCH:-$(date +%s)}
+        elapsed=$(( $(date +%s) - start + BUILD_JOB_SETUP_MARGIN_SECONDS ))
+        budget=$(( BUILD_JOB_STOP_SECONDS - elapsed ))
+        echo "build job 已运行约 ${elapsed}s，本次编译预算 ${budget}s（job 开始后 5h55m 停止编译，留 5min 存缓存）"
+        if [ "$budget" -le 0 ]; then
+          echo "::error ::build job 已运行 ${elapsed}s（超过 5h55m 阈值），直接失败以便保存缓存"
+          exit 1
+        fi
+        set +e
+        # 磁盘看门狗：剩余低于 6G 主动终止编译，避免 runner 写满磁盘后连日志/缓存都保不住。
+        (
+          while true; do
+            avail=$(df --output=avail -BG / 2>/dev/null | tail -n1 | tr -dc '0-9')
+            if [ -n "$avail" ] && [ "$avail" -lt 6 ]; then
+              echo "::error ::磁盘剩余仅 ${avail}G，主动终止编译（保存日志/缓存）"
+              pkill -TERM -x make 2>/dev/null || true
+              sleep 5
+              pkill -KILL -x make 2>/dev/null || true
+              break
+            fi
+            sleep 60
+          done
+        ) &
+        disk_watchdog=$!
+        # V=1（=V=w）：子 make 以 -s 运行、不回显每条命令；stderr 写入 compile.log，
+        # CI 日志只保留进度行，失败时上传 compile.log 即可看到真实报错。
+        timeout --signal=TERM --kill-after=60s "$budget" \
+          bash -c 'make -j$(($(nproc)+1)) V=1' \
+          2> >(gawk '{ print strftime("[%H:%M:%S]"), $0; fflush() }' > compile.log)
+        rc=$?
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ]; then
+          if grep -qE "target/linux failed|target/linux/compile.*Error" compile.log; then
+            echo "::warning ::target/linux 失败，重跑 make -j1 V=s target/linux/compile 以获取详细错误"
+            timeout 600 make -j1 V=s target/linux/compile 2>&1 | tail -120 | tee -a compile.log || true
+          fi
+          if grep -qE "package/kernel/linux failed|package/kernel/linux/compile.*Error" compile.log; then
+            echo "::warning ::package/kernel/linux 失败，重跑 make -j1 V=s package/kernel/linux/compile 以获取详细错误"
+            timeout 600 make -j1 V=s package/kernel/linux/compile 2>&1 | tail -120 | tee -a compile.log || true
+          fi
+        fi
+        kill "$disk_watchdog" 2>/dev/null || true
+        sleep 1
+        set -e
+        if [ "$rc" -ne 0 ]; then
+          cp -f compile.log "$GITHUB_WORKSPACE/compile.log" || true
+        fi
+        if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+          echo "::error ::编译到达 job 开始后 5h55m 阈值，主动中断（本次预算 ${budget}s），留 5min 保存缓存"
+          exit 1
+        fi
+        [ "$rc" -eq 0 ] || exit "$rc"
         echo "status=success" >> $GITHUB_OUTPUT
+
+    - name: 上传编译日志
+      if: failure()
+      continue-on-error: true
+      uses: actions/upload-artifact@main
+      with:
+        name: compile-log-${{ github.event.inputs.MACH }}-${{ matrix.target }}
+        path: compile.log
+        if-no-files-found: ignore
+        retention-days: 7
+
+    - name: 清理旧缓存（每个 key 前缀只留最新 1 个）
+      # ccache 每次成功构建都会存一个新快照（key 带时间戳），不清理会占满
+      # 仓库 10GB 配额，把工具链缓存和其他机型的快照挤掉。
+      if: always() && env.Cache == '1'
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        gh cache list --limit 100 --json id,key,createdAt \
+          --jq '.[] | [.createdAt, (.id|tostring), .key] | @tsv' \
+          | sort -r \
+          | awk -F'\t' '$3 ~ /-cache-openwrt-[0-9]+$/ {
+              base=$3; sub(/-[0-9]+$/, "", base);
+              if (seen[base]++ >= 1) print $2
+            }' \
+          | while read -r id; do [ -n "$id" ] && gh cache delete "$id" || true; done
      
     - name: 检查空间使用情况
       if: (!cancelled())
