@@ -429,6 +429,7 @@ jobs:
 
     - name: 上传工具链到 Release
       if: env.CACHE_ONLY == 'true'
+      continue-on-error: true
       working-directory: ./openwrt
       env:
         GH_TOKEN: ${{ github.token }}
