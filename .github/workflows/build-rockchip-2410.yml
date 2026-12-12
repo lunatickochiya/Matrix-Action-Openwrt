@@ -318,7 +318,7 @@ jobs:
         awk '/turboacc/ { print }' .config
 
     - name: 下载包文件
-      if: steps.config.outputs.status == 'success'
+      if: steps.config.outputs.status == 'success' && env.CACHE_ONLY != 'true'
       run: |
         cd openwrt
         make download -j$(nproc)
