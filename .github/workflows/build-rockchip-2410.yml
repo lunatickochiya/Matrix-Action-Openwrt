@@ -317,6 +317,19 @@ jobs:
         echo "------------------------"
         awk '/turboacc/ { print }' .config
 
+    - name: 准备宿主工具链（Rust/Go/LLVM/Python）
+      # 移植自 AP-action / RK-action：
+      # - rust/host 不再从源码编 rustc，改用 runner rustup 同版本工具链
+      # - Go 用 runner 自带的 GOROOT 做 external bootstrap，跳过数小时的多级 Go 源码引导
+      # - eBPF 用 runner LLVM，host Python 关闭 PGO
+      if: steps.config.outputs.status == 'success' && env.CACHE_ONLY != 'true'
+      working-directory: ./openwrt
+      run: |
+        bash "$GITHUB_WORKSPACE/.github/scripts/prepare-rust.sh" || \
+          echo "::warning ::Rust 注入失败，回退到源码构建"
+        bash "$GITHUB_WORKSPACE/.github/scripts/prepare-build-host.sh" || \
+          echo "::warning ::宿主工具链准备失败，保持 OpenWrt 默认行为"
+
     - name: 下载包文件
       if: steps.config.outputs.status == 'success' && env.CACHE_ONLY != 'true'
       run: |
