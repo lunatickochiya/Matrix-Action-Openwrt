@@ -355,7 +355,7 @@ jobs:
       # 工具链缓存由 CACHE_ONLY=true 的预热任务单独保存，key 只与 tools/toolchain
       # 的 git hash 有关，命中时 fetch 会顺手改 Makefile 跳过工具链编译。
       id: tc_cache
-      if: env.Cache == '1' && env.CACHE_ONLY != 'true' && !cancelled()
+      if: env.Cache == '1' && !cancelled()
       uses: lunatickochiya/cachewrtbuild@save-on-failure
       with:
         ccache: 'true'
@@ -368,7 +368,7 @@ jobs:
     - name: 恢复工具链（Release 兜底）
       # Actions 缓存未命中时，从 toolchain-cache Release 下载同 tools/toolchain
       # hash 的压缩包；没有就现场编译，不阻断构建。
-      if: env.Cache == '1' && env.CACHE_ONLY != 'true' && steps.tc_cache.outputs.hit != '1'
+      if: env.Cache == '1' && steps.tc_cache.outputs.hit != '1'
       working-directory: ./openwrt
       env:
         GH_TOKEN: ${{ github.token }}
@@ -393,7 +393,7 @@ jobs:
     - name: 修正工具链缓存时间戳
       # actions/cache 解压后 mtime 可能早于源码，make 会把 host/tool stamp 判为过期，
       # 白重编一遍工具链。touch 一下 stamp，再补 tmp/.build（所有 stamp 的公共依赖）。
-      if: env.CACHE_ONLY != 'true' && !cancelled()
+      if: !cancelled()
       working-directory: ./openwrt
       run: |
         if [ -d staging_dir ]; then
@@ -442,6 +442,13 @@ jobs:
         set +e
         make -j$(nproc) tools/install toolchain/install
         rc=$?
+        if [ "$rc" -eq 0 ]; then
+          # 参考 RK-action 的预热思路：把重包对象提前写进 .ccache，随工具链缓存保存。
+          # iptables 任务的关键路径是 node/V8；先在这里编完，固件构建恢复缓存后直接命中。
+          echo -e "prewarm node (V8) for firmware build"
+          make -j$(nproc) package/feeds/packages/node/compile V=1 || true
+          ccache -s 2>/dev/null || true
+        fi
         kill "$disk_watchdog" 2>/dev/null || true
         set -e
         [ "$rc" -eq 0 ] || exit "$rc"
