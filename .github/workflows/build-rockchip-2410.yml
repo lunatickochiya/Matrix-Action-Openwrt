@@ -331,6 +331,26 @@ jobs:
         echo "------------------------"
         awk '/turboacc/ { print }' .config
 
+    - name: 安装 sccache（Rust 编译缓存）
+      # 参考 RK-action：CONFIG_RUST_SCCACHE=y 后 rustc 走 RUSTC_WRAPPER=sccache，
+      # .sccache 随 ccache 缓存一起存取。安装失败则保持默认行为。
+      if: steps.config.outputs.status == 'success' && env.CACHE_ONLY != 'true'
+      working-directory: ./openwrt
+      run: |
+        if ! command -v sccache >/dev/null 2>&1; then
+          SCCACHE_VER=0.21.0
+          URL="https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VER}/sccache-v${SCCACHE_VER}-x86_64-unknown-linux-musl.tar.gz"
+          curl -fsSL "$URL" -o /tmp/sccache.tar.gz && \
+            tar -xzf /tmp/sccache.tar.gz -C /tmp && \
+            sudo install -m 0755 "/tmp/sccache-v${SCCACHE_VER}-x86_64-unknown-linux-musl/sccache" /usr/local/bin/sccache || true
+        fi
+        if command -v sccache >/dev/null 2>&1; then
+          grep -q '^CONFIG_RUST_SCCACHE=' .config || echo 'CONFIG_RUST_SCCACHE=y' >> .config
+          sccache --version
+        else
+          echo "::warning ::sccache 安装失败，保持 Rust 默认编译行为"
+        fi
+
     - name: 准备宿主工具链（Rust/Go/LLVM/Python）
       # 移植自 AP-action / RK-action：
       # - rust/host 不再从源码编 rustc，改用 runner rustup 同版本工具链
@@ -415,6 +435,8 @@ jobs:
       with:
         ccache: 'true'
         toolchain: 'false'
+        extra_paths: |
+          .sccache
         mixkey: rockchip${{ env.eBPF }}${{ env.Branch }}
         prefix: ${{ github.workspace }}/openwrt
         # CacheSave=true 表示保存；input skip_saving 的语义是 true=跳过保存。
@@ -509,6 +531,8 @@ jobs:
         BUILD_JOB_SETUP_MARGIN_SECONDS: '60'
         # ccache 上限 6G：太小内核对象会被后续包挤出，太大又会挤占 10G 缓存配额。
         CCACHE_MAXSIZE: '6G'
+        # Rust 的 sccache 单独限 2G，避免和 ccache 一起挤占缓存配额。
+        SCCACHE_CACHE_SIZE: '2G'
       run: |
         start=${BUILD_JOB_START_EPOCH:-$(date +%s)}
         elapsed=$(( $(date +%s) - start + BUILD_JOB_SETUP_MARGIN_SECONDS ))
