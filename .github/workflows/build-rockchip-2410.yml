@@ -393,7 +393,7 @@ jobs:
     - name: 修正工具链缓存时间戳
       # actions/cache 解压后 mtime 可能早于源码，make 会把 host/tool stamp 判为过期，
       # 白重编一遍工具链。touch 一下 stamp，再补 tmp/.build（所有 stamp 的公共依赖）。
-      if: !cancelled()
+      if: (!cancelled())
       working-directory: ./openwrt
       run: |
         if [ -d staging_dir ]; then
