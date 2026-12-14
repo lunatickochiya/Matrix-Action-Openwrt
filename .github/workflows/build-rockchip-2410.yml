@@ -445,6 +445,8 @@ jobs:
     - name: 编译 tools + toolchain（缓存预热）
       if: env.CACHE_ONLY == 'true'
       working-directory: ./openwrt
+      env:
+        CCACHE_MAXSIZE: '6G'
       run: |
         echo -e "$(nproc) thread toolchain compile"
         (
