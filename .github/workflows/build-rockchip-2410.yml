@@ -52,6 +52,16 @@ on:
         - 'false'
         - 'true'
 
+      TARGET_ONLY:
+        description: 'Build only one firewall target (debug/retry)'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+        - 'both'
+        - 'iptables'
+        - 'nftables'
+
       patch_repo:
         description: 'Use json patch repo true(1) or false(0) See ReadME'
         required: true
@@ -90,6 +100,10 @@ jobs:
           if [ "${{ github.event.inputs.CACHE_ONLY }}" == "true" ] && [ "${{ github.event.inputs.MACH }}" == "${{ matrix.rockchip }}" ]; then
             # 工具链与 iptables/nftables 无关，缓存预热只跑一个 target，避免重复上传同一 asset。
             matrix={\"include\":[{\"target\":\"rockchip-iptables\",\"repo\":\"${{ github.event.inputs.REPO }}\"}]}
+          elif [ "${{ github.event.inputs.TARGET_ONLY }}" == "iptables" ] && [ "${{ github.event.inputs.MACH }}" == "${{ matrix.rockchip }}" ]; then
+            matrix={\"include\":[{\"target\":\"rockchip-iptables\",\"repo\":\"${{ github.event.inputs.REPO }}\"}]}
+          elif [ "${{ github.event.inputs.TARGET_ONLY }}" == "nftables" ] && [ "${{ github.event.inputs.MACH }}" == "${{ matrix.rockchip }}" ]; then
+            matrix={\"include\":[{\"target\":\"rockchip-nftables\",\"repo\":\"${{ github.event.inputs.REPO }}\"}]}
           elif [ "${{ github.event.inputs.MACH }}" == "${{ matrix.rockchip }}" ] && [ "${{ github.event.inputs.REPO }}" == "openwrt-24.10" ]; then
             matrix={\"include\":[{\"target\":\"rockchip-iptables\",\"repo\":\"openwrt-24.10\"},{\"target\":\"rockchip-nftables\",\"repo\":\"openwrt-24.10\"}]}
           elif [ "${{ github.event.inputs.MACH }}" == "${{ matrix.rockchip }}" ] && [ "${{ github.event.inputs.REPO }}" == "main" ]; then
@@ -394,14 +408,17 @@ jobs:
     - name: 缓存staging（ccache）
       # 工具链由上面的 tc_cache / Release 恢复；这里只缓存 .ccache，避免和工具链
       # 缓存重复占用仓库的 10GB Actions 缓存配额。
+      # iptables/nftables 共用同一份 ccache（同 arch、同 toolchain hash），
+      # 让先成功的任务把 node 等重包的编译结果留给另一个任务。
       if: env.Cache == '1' && env.CACHE_ONLY != 'true' && !cancelled()
       uses: lunatickochiya/cachewrtbuild@save-on-failure
       with:
         ccache: 'true'
         toolchain: 'false'
-        mixkey: ${{ matrix.target }}${{ env.eBPF }}${{ env.Branch }}
+        mixkey: rockchip${{ env.eBPF }}${{ env.Branch }}
         prefix: ${{ github.workspace }}/openwrt
-        skip_saving: ${{ env.CacheSave }}
+        # CacheSave=true 表示保存；input skip_saving 的语义是 true=跳过保存。
+        skip_saving: ${{ env.CacheSave != 'true' }}
 
     - name: 编译 tools + toolchain（缓存预热）
       if: env.CACHE_ONLY == 'true'
@@ -512,8 +529,13 @@ jobs:
         disk_watchdog=$!
         # V=1（=V=w）：子 make 以 -s 运行、不回显每条命令；stderr 写入 compile.log，
         # CI 日志只保留进度行，失败时上传 compile.log 即可看到真实报错。
+        # node/V8 是 iptables 任务的关键路径：先单独用满核编译，避免和 world 里
+        # 其它重包争 CPU（上一轮 iptables 卡在 node 上 3h39m 仍未完成）。
         timeout --signal=TERM --kill-after=60s "$budget" \
-          bash -c 'make -j$(($(nproc)+1)) V=1' \
+          bash -c '
+            make -j$(nproc) package/feeds/packages/node/compile V=1 || true
+            make -j$(($(nproc)+1)) V=1
+          ' \
           2> >(gawk '{ print strftime("[%H:%M:%S]"), $0; fflush() }' > compile.log)
         rc=$?
         if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 137 ]; then
